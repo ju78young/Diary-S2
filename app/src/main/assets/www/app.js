@@ -1154,7 +1154,7 @@
     if ((day.photos || []).length) {
       const ids = day.photos.slice(0, 4).map(p => p.id);
       const urls = await Promise.all(ids.map(id => photoUrl(id, true)));
-      body += `<div class="dc-photos">` + urls.map(u => u ? `<img class="dc-photo" src="${u}" alt="">` : '').join('') +
+      body += `<div class="dc-photos">` + urls.map((u, idx) => u ? `<img class="dc-photo" src="${u}" data-pid="${esc(ids[idx])}" alt="">` : '').join('') +
         (day.photos.length > 4 ? `<div class="dc-photo-more">+${day.photos.length - 4}</div>` : '') + `</div>`;
     }
 
@@ -3341,7 +3341,7 @@
       el.className = 'photo-thumb';
       el.setAttribute('role', 'button');
       el.tabIndex = 0;
-      el.innerHTML = u ? `<img src="${u}" alt="">` : '';
+      el.innerHTML = u ? `<img src="${u}" data-pid="${esc(p.id)}" alt="">` : '';
       if (p.aim && AIM_LABEL[p.aim]) el.insertAdjacentHTML('beforeend', `<span class="thumb-tag">${AIM_LABEL[p.aim]}</span>`);
       el.appendChild(makeThumbDelete(() => deleteAccPhoto(p.id)));
       el.addEventListener('click', () => openLightbox(list, list.findIndex(x => x.id === p.id), 'account'));
@@ -3740,7 +3740,7 @@
       el.className = 'photo-thumb';
       el.setAttribute('role', 'button');
       el.tabIndex = 0;
-      el.innerHTML = u ? `<img src="${u}" alt="">` : '';
+      el.innerHTML = u ? `<img src="${u}" data-pid="${esc(p.id)}" alt="">` : '';
       el.appendChild(makeThumbDelete(() => deleteDayPhoto(p.id)));
       el.addEventListener('click', () => openLightbox(list, list.findIndex(x => x.id === p.id), 'day'));
       el.addEventListener('keydown', e => {
@@ -4393,23 +4393,94 @@
     const d = parseYmd(state.day);
     return `누룽지 다이어리 ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
-  function savePdf() {
+  const PDF_SCREEN_PHOTO_MAX = 2000;
+  const PDF_MONTH_PHOTO_MAX = 2000;
+  const PDF_YEAR_PHOTO_MAX = 1400;
+
+  async function pdfPhotoBlob(rec, maxSide) {
+    if (!rec) return null;
+    const srcBlob = rec.blob || rec.thumb;
+    if (!srcBlob) return null;
+    if (!maxSide || (rec.w && rec.h && Math.max(rec.w, rec.h) <= maxSide)) return srcBlob;
+    const { img, url } = await loadImage(srcBlob);
+    try {
+      const nw = img.naturalWidth || img.width || 1, nh = img.naturalHeight || img.height || 1;
+      if (Math.max(nw, nh) <= maxSide) return srcBlob;
+      const c = document.createElement('canvas');
+      drawTo(c, img, maxSide);
+      const made = await canvasBlob(c, PHOTO_QUALITY);
+      c.width = 0; c.height = 0;
+      return made || srcBlob;
+    } finally {
+      try { img.src = ''; } catch (e) { /* 무시 */ }
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  let screenPdfUrls = [];
+  let screenPdfRestore = [];
+  let screenPdfTimer = null;
+  function restoreScreenPdfPhotos() {
+    if (screenPdfTimer) { clearTimeout(screenPdfTimer); screenPdfTimer = null; }
+    for (const item of screenPdfRestore) {
+      try { if (item.img && item.img.isConnected) item.img.src = item.prevSrc; } catch (e) { /* 무시 */ }
+    }
+    screenPdfRestore = [];
+    screenPdfUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) { /* 무시 */ } });
+    screenPdfUrls = [];
+  }
+  window.addEventListener('afterprint', () => {
+    if (screenPdfRestore.length || screenPdfUrls.length) restoreScreenPdfPhotos();
+  });
+
+  async function upgradeScreenPhotosForPdf(maxSide) {
+    restoreScreenPdfPhotos();
+    const imgs = Array.from(document.querySelectorAll('#weekDiary img, #weekView img, #dayView img'));
+    const tasks = imgs.map(async img => {
+      const holder = img.closest('[data-pid]');
+      const pid = img.dataset.pid || (holder && holder.dataset.pid);
+      if (!pid) return;
+      const rec = await getPhoto(pid);
+      const blob = await pdfPhotoBlob(rec, maxSide);
+      if (!blob) return;
+      const u = URL.createObjectURL(blob);
+      screenPdfUrls.push(u);
+      screenPdfRestore.push({ img, prevSrc: img.src });
+      img.src = u;
+      if (typeof img.decode === 'function') {
+        try { await img.decode(); } catch (e) { /* 무시 */ }
+      }
+    });
+    await Promise.all(tasks);
+  }
+
+  async function savePdf() {
     // 1년 PDF를 만든 직후라면 그 인쇄용 페이지를 먼저 치운다(현재 화면이 가려지지 않게)
     if (document.body.classList.contains('year-mode')) clearYearPrint();
     const title = currentDocTitle();
+    try { await upgradeScreenPhotosForPdf(PDF_SCREEN_PHOTO_MAX); } catch (e) { /* 원본 교체 실패 시 기존 화면 그대로 진행 */ }
     if (hasBridge && typeof Bridge.saveAsPdf === 'function') {
-      try { Bridge.saveAsPdf(title); toast('PDF로 저장 창을 엽니다', 2500); }
-      catch (e) { toast('PDF 저장 실패: ' + e.message, 3500); }
+      try {
+        Bridge.saveAsPdf(title);
+        toast('PDF로 저장 창을 엽니다', 2500);
+        screenPdfTimer = setTimeout(restoreScreenPdfPhotos, 600000);
+      } catch (e) {
+        restoreScreenPdfPhotos();
+        toast('PDF 저장 실패: ' + e.message, 3500);
+      }
       return;
     }
     toast('인쇄 창에서 “PDF로 저장”을 고르세요', 2600);
-    setTimeout(() => window.print(), 350);
+    setTimeout(() => {
+      window.print();
+      screenPdfTimer = setTimeout(restoreScreenPdfPhotos, 600000);
+    }, 350);
   }
 
   /* ---------------- 1년 다이어리 PDF (월 12장 + 주 52/53장, 가로 A4) ----------------
      굿노트에 올려 쓰는 종이 다이어리처럼, 한 해 전체를 가로형 A4 벡터 텍스트로 찍는다.
      화면 조작 요소는 인쇄에서 숨기고 #yearPrint 안의 페이지만 인쇄한다.
-     사진은 저장된 썸네일(240px)만 써서 64장을 한 번에 만들어도 메모리가 버틴다. */
+     한 달 PDF는 최대 2000px, 1년 PDF는 메모리를 고려해 최대 1400px 원본 리사이즈 사진을 쓴다. */
   const MONTH_EN = ['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE',
     'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
   const WD_EN = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
@@ -4423,13 +4494,13 @@
     const rule = $('#pageRule');
     if (rule) rule.textContent = '';
   }
-  function yearPhotoUrl(id) {
-    return getPhoto(id).then(rec => {
-      if (!rec) return '';
-      const u = URL.createObjectURL(rec.thumb || rec.blob);
-      yearObjUrls.push(u);
-      return u;
-    });
+  async function yearPhotoUrl(id, maxSide) {
+    const rec = await getPhoto(id);
+    const blob = await pdfPhotoBlob(rec, maxSide);
+    if (!blob) return '';
+    const u = URL.createObjectURL(blob);
+    yearObjUrls.push(u);
+    return u;
   }
   /** 월별 메모 사진 — 영수증 글자가 읽히도록 저장된 원본(긴 변 1080px)을 그대로 쒴다 */
   function yearMemoPhotoUrl(id) {
@@ -4565,7 +4636,7 @@
   }
 
   /** 주간 1장 — 왼쪽 위 MEMO + 일~토 7칸 (4열 × 2행) */
-  async function buildYearWeekPage(year, week, days, prevMap) {
+  async function buildYearWeekPage(year, week, days, prevMap, photoMaxSide) {
     const page = document.createElement('div');
     page.className = 'year-page yp-week';
     page.dataset.page = `week-${pad(week.no)}`;
@@ -4578,7 +4649,7 @@
       const isOut = d.getFullYear() !== year;
       const wd = d.getDay();
       // 앱에서 맞춰 둔 사진 자리·크기를 그대로 (같은 백분율 좌표)
-      const photos = await photoLayerHtml(day, 'yw', id => yearPhotoUrl(id));
+      const photos = await photoLayerHtml(day, 'yw', id => yearPhotoUrl(id, photoMaxSide));
       // 말일 칸에는 그 달 ⚡ 전기차 충전 합계를 머리줄에 함께 적는다
       const evSum = isMonthEnd(ds) ? evSumOf(days, d.getFullYear(), d.getMonth() + 1) : null;
       cells.push(`<div class="yw-cell yw-day${isOut ? ' out' : ''}" data-date="${ds}">
@@ -4653,13 +4724,14 @@
       const m = weekMonthOf(w.start);
       (weeksByMonth[m] = weeksByMonth[m] || []).push(w);
     });
+    const photoMaxSide = month ? PDF_MONTH_PHOTO_MAX : PDF_YEAR_PHOTO_MAX;
     const months = month ? [month] : Array.from({ length: 12 }, (_, i) => i + 1);
     const order = [];
     let weekCount = 0;
     for (const m of months) {
       // 그 달의 주간 장들을 먼저 놓고, 맨 마지막 장에 그 달을 결산하는 ‘○월 메모’를 둔다
       for (const w of (weeksByMonth[m] || [])) {
-        const page = await buildYearWeekPage(year, w, days, prevMap);
+        const page = await buildYearWeekPage(year, w, days, prevMap, photoMaxSide);
         host.appendChild(page);
         syncPhotoHeights(page);          // 사진을 사진 비율에 맞춰 칸 안에 다시 앉힌다
         watchPhotoLayers(page);
