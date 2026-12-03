@@ -1,1 +1,59 @@
+name: Build APK and PC Exe
 
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.4'
+
+      - name: Build Debug APK
+        run: |
+          gradle assembleDebug
+          TAG="${GITHUB_REF_NAME:-v1.3.9}"
+          cp app/build/outputs/apk/debug/app-debug.apk "Nurungji-Weekly-Diary-${TAG}-debug.apk"
+
+      - name: Build PC Exe & Zip
+        run: |
+          sudo apt-get update && sudo apt-get install -y nsis
+          pip install pillow
+          sudo mkdir -p /workspace/.nsis/root/usr/bin /workspace/.nsis/root/usr/share
+          sudo ln -sf /usr/bin/makensis /workspace/.nsis/root/usr/bin/makensis
+          sudo ln -sf /usr/share/nsis /workspace/.nsis/root/usr/share/nsis
+          mkdir -p desktop/assets
+          curl -fL -o desktop/assets/python-embed.zip https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip
+          python3 desktop/build_setup.py
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: diary-builds
+          path: |
+            Nurungji-Weekly-Diary-*-debug.apk
+            desktop/dist/*.exe
+            desktop/dist/*.zip
+
+      - name: Upload to Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Nurungji-Weekly-Diary-*-debug.apk
+            desktop/dist/*.exe
+            desktop/dist/*.zip
